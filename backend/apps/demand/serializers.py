@@ -9,9 +9,12 @@ from apps.demand.models import (
     RequirementStatus,
 )
 from apps.demand.services import (
+    criteria_errors,
     edit_returns_to_draft,
+    evidence_preference_errors,
     product_type_code_errors,
     ready_gate_errors,
+    requirement_criteria_errors,
 )
 from apps.registry.controlled_values import (
     legacy_fields,
@@ -120,6 +123,7 @@ class BuyerRequirementSerializer(serializers.ModelSerializer):
             gate = ready_gate_errors(
                 obj.product_category, obj.required_evidence, obj.product_type_code
             )
+            gate.update(requirement_criteria_errors(obj))
             cached = list(reasons) + [
                 message for messages in gate.values() for message in messages
             ]
@@ -262,6 +266,22 @@ class BuyerRequirementSerializer(serializers.ModelSerializer):
                 "Delivery window end date cannot precede start date."
             ]
 
+        # ISSUE-046: an unreadable or unsupported criterion is refused when it is sent.
+        errors.update(
+            criteria_errors(
+                attrs.get("mandatory_criteria"), attrs.get("preferred_criteria")
+            )
+        )
+        # The two inputs can arrive in different edits, so the stored one counts too.
+        if "preferred_criteria" in attrs or "required_evidence" in attrs:
+            for field, messages in evidence_preference_errors(
+                *(
+                    attrs.get(name, getattr(self.instance, name, None))
+                    for name in ("preferred_criteria", "required_evidence")
+                )
+            ).items():
+                errors.setdefault(field, []).extend(messages)
+
         # ISSUE-007: status changes only through POST mark-ready / close (apps/demand/services.py).
         # On update, a PATCH that tries to change requirement_status is rejected (400
         # invalid_transition); sending the current value back (a full-form save) is ignored.
@@ -278,11 +298,19 @@ class BuyerRequirementSerializer(serializers.ModelSerializer):
             elif requested == RequirementStatus.CLOSED:
                 raise InvalidTransition("A requirement cannot be created Closed.")
 
-        # Full validation gate when target status is Ready for Matching
-        status_val = attrs.get(
-            "requirement_status",
-            getattr(self.instance, "requirement_status", RequirementStatus.DRAFT),
-        )
+        # Full validation gate when the saved record will remain or start as Ready for Matching.
+        # NEW-46 (TD-14, Adrika 25 Dec 2026): a material edit on a Ready requirement returns it to
+        # Draft in update(), so gate-breaking edits must save as Draft rather than fail with 400.
+        # Non-material edits (owner, notes) keep Ready and still pass the gate; POST as Ready still
+        # checks the full gate.
+        if self.instance is not None:
+            status_val = (
+                RequirementStatus.DRAFT
+                if edit_returns_to_draft(self.instance, attrs)
+                else self.instance.requirement_status
+            )
+        else:
+            status_val = attrs.get("requirement_status", RequirementStatus.DRAFT)
         if status_val == RequirementStatus.READY_FOR_MATCHING:
             target_mkt = attrs.get(
                 "target_market", getattr(self.instance, "target_market", "")
